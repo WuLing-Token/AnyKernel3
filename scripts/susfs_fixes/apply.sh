@@ -81,8 +81,13 @@ verify_finasu_native_susfs() {
 
   # my_* 符号已全局导出（6.6/6.12 主补丁在 security/selinux/{hooks,selinuxfs}.c 内联调用）
   for SYM in my_write_context my_write_access my_setprocattr; do
-    grep -qE "^(ssize_t|int) $SYM\(" "$FINASU_KSU/feature/selinux_hide.c" \
-      || { echo "::error::FinaSU selinux_hide.c 未全局导出 $SYM（SUSFS 内联 SELinux 钩子将无法链接）" >&2; exit 1; }
+    if [ "$SYM" = "my_setprocattr" ]; then
+      grep -qE '^(KSU_SETPROCATTR_LINKAGE )?int (__nocfi )?my_setprocattr\(const char \*name, void \*value, size_t size\)$' "$FINASU_KSU/feature/selinux_hide.c" \
+        || { echo "::error::FinaSU selinux_hide.c 未定义 my_setprocattr（SUSFS 内联 SELinux 钩子将无法链接）" >&2; exit 1; }
+    else
+      grep -qE "^(ssize_t|int) $SYM\(" "$FINASU_KSU/feature/selinux_hide.c" \
+        || { echo "::error::FinaSU selinux_hide.c 未全局导出 $SYM（SUSFS 内联 SELinux 钩子将无法链接）" >&2; exit 1; }
+    fi
   done
 
   # susfs_init() 由驱动 init 原生调用
@@ -92,6 +97,46 @@ verify_finasu_native_susfs() {
   echo "FinaSU 原生 SUSFS 集成校验通过"
 }
 
+# FinaSU selinux_hide.c 的 cap_capable_fn / audit_log_n_untrustedstring_fn /
+# security_validate_transition_fn 声明位于条件块外，但其唯一使用点
+# my_inode_setxattr() 与 selinux_hide_init() 中的符号解析赋值都在
+# #ifndef CONFIG_KSU_SUSFS 分支内。SUSFS 构建下三者成为未使用变量，
+# clang -Werror,-Wunused-variable 直接中断编译。把声明包进同名条件，
+# 与使用点保持一致；非 SUSFS 构建不受影响。上游已自行修复时跳过。
+fix_finasu_selinux_hide_decls() {
+  local f="$KERNEL_ROOT/KernelSU/kernel/feature/selinux_hide.c"
+  [ -f "$f" ] || return 0
+  grep -q 'cap_capable_fn' "$f" || return 0
+  python3 - "$f" <<'PYEOF'
+import re, sys
+
+path = sys.argv[1]
+s = open(path, encoding="utf-8", errors="surrogateescape").read()
+
+# 三个声明的完整文本（含 6.6 版本分岔的 #if/#else/#endif）
+pat = re.compile(
+    r"static int \(\*cap_capable_fn\)[^\n]*\n[^\n]*\n"
+    r"static void \(\*audit_log_n_untrustedstring_fn\)[^\n]*\n"
+    r"#if LINUX_VERSION_CODE >= KERNEL_VERSION\(6, 6, 0\)\n"
+    r"static int \(\*security_validate_transition_fn\)[^\n]*\n"
+    r"#else\n"
+    r"static int \(\*security_validate_transition_fn\)[^\n]*\n[^\n]*\n"
+    r"#endif\n"
+)
+m = pat.search(s)
+if not m:
+    if "#ifndef CONFIG_KSU_SUSFS\nstatic int (*cap_capable_fn)" in s:
+        print("selinux_hide.c: declarations already guarded, skip")
+        sys.exit(0)
+    print("::error::selinux_hide.c: 未找到预期的三处函数指针声明（上游结构可能已变化）", file=sys.stderr)
+    sys.exit(1)
+
+s = s[:m.start()] + "#ifndef CONFIG_KSU_SUSFS\n" + m.group(0) + "#endif\n" + s[m.end():]
+open(path, "w", encoding="utf-8", errors="surrogateescape").write(s)
+print("selinux_hide.c: wrapped cap_capable/audit_log/security_validate_transition declarations in #ifndef CONFIG_KSU_SUSFS")
+PYEOF
+}
+
 case "$KSU_VARIANT" in
   "SukiSU-Nova"|"BakaSU")
     echo "SukiSU-Nova/BakaSU 使用内置 SUSFS 支持"
@@ -99,6 +144,7 @@ case "$KSU_VARIANT" in
   "FinaSU")
     echo "FinaSU 使用树内原生 SUSFS 集成（驱动侧不打补丁，形态同 SukiSU-Nova/BakaSU）"
     verify_finasu_native_susfs
+    fix_finasu_selinux_hide_decls
     ;;
 esac
 
@@ -109,19 +155,16 @@ if [[ ! "$CURRENT_SUB" =~ ^[0-9]+$ ]]; then
 fi
 
 # ---- susfs4ksu R28 getpriority/priority uid filter 开关归一化 ----
-# 该特性整套代码（含 susfs_switch_to_ksu_domain / susfs_restore_creds 两个辅助
-# 函数）以 CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER 为开关，但 SukiSU-Nova(builtin)、
-# BakaSU、FinaSU 的原生驱动 Kconfig 均未定义该选项，同时 SukiSU-Nova 驱动的
-# supercall 分发（CMD_SUSFS_SET_PRIORITY_UID_FILTER）与 pkg_observer 无条件调用
-# susfs_set_priority_uid_filter / susfs_parse_priority_app_strings，于是：
-#   - susfs.c 的两个辅助函数失去唯一调用方，clang -Werror,-Wunused-function
-#     直接中断编译（FinaSU/BakaSU/SukiSU-Nova 三个变体均复现）；
-#   - susfs.h 中的声明被裁掉，SukiSU-Nova 驱动侧报 -Wimplicit-function-declaration。
-# 把开关上提到 CONFIG_KSU_SUSFS（启用 SUSFS 时恒为 y）使特性完整可用。
-# 仅改写预处理指令行：susfs.c 里 copy_config_to_buf() 的
-# "CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER\n" 字符串字面量保持原样，管理器
-# 仍能按原名识别该特性。
+# 旧版驱动未定义该选项，但无条件调用辅助函数，导致 clang 的未使用函数和
+# 隐式声明检查中断构建。仅为这些旧版保留 CONFIG_KSU_SUSFS 兜底；
+# 新版 SukiSU-Nova/BakaSU/FinaSU 已原生提供该选项，必须保留其独立开关。
 normalize_priority_uid_filter_guard() {
+  if grep -RqsE '^[[:space:]]*config[[:space:]]+KSU_SUSFS_PRIORITY_UID_FILTER([[:space:]]|$)' \
+    "$KERNEL_ROOT/KernelSU/kernel/Kconfig"; then
+    echo "驱动已原生支持 PRIORITY_UID_FILTER，保留独立配置"
+    return 0
+  fi
+
   local f
   # 主补丁中的 +#ifdef/+#endif 行（不触碰上下文行，hunk 行数不变，可正常应用）
   [[ -f "$SUSFS_PATCH" ]] \
@@ -282,47 +325,189 @@ if [[ "$ANDROID_VERSION" == "android16" && "$KERNEL_VERSION" == "6.12" ]]; then
   normalize_exec_include_hunk
 fi
 
+# 5.10.275+ / 5.15.226+ LTS 在 vfs_statx() 的 vfs_getattr() 后新增了
+# `if (error) goto out_path;`，导致 SUSFS 主补丁中 vfs_statx() 的整段 hunk
+# 上下文失配被拒，进而让前一个 hunk 声明的 `fname` 触发 -Werror,-Wunused-variable，
+# 同时丢失 ksu_handle_stat 与 SUS_KSTAT 逻辑。按源码实际内容补齐该上下文行并重算 hunk 行数。
+normalize_stat_vfs_statx_hunk() {
+  python3 - "$SUSFS_PATCH" <<'PYEOF'
+import re
+import sys
+
+patch_path = sys.argv[1]
+try:
+    src = open("fs/stat.c", encoding="utf-8", errors="surrogateescape").read()
+except OSError:
+    raise SystemExit(0)
+
+m_src = re.search(
+    r"\terror = vfs_getattr\(&path, stat, request_mask, flags\);\n"
+    r"((?:[ \t]*\n|\tif \(error\)\n\t\tgoto [A-Za-z0-9_]+;\n)+)"
+    r"\tstat->mnt_id = real_mount\(path\.mnt\)->mnt_id;\n",
+    src,
+)
+if not m_src or "if (error)" not in m_src.group(1):
+    print("fs/stat.c vfs_statx 不含 vfs_getattr 错误早退，补丁无需归一化")
+    raise SystemExit(0)
+
+ctx_lines = [" " + l for l in m_src.group(1).splitlines()]
+
+with open(patch_path, encoding="utf-8", errors="surrogateescape") as f:
+    lines = f.read().splitlines()
+
+hdr = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+out = []
+cur_file = None
+updated = 0
+i = 0
+
+while i < len(lines):
+    line = lines[i]
+    if line.startswith("+++ b/"):
+        cur_file = line[6:].split("\t")[0].strip()
+        out.append(line)
+        i += 1
+        continue
+
+    m = hdr.match(line)
+    if not m:
+        out.append(line)
+        i += 1
+        continue
+
+    j = i + 1
+    body = []
+    while j < len(lines) and not lines[j].startswith(("@@", "diff --git")):
+        body.append(lines[j])
+        j += 1
+
+    if cur_file == "fs/stat.c":
+        getattr_idx = next(
+            (k for k, l in enumerate(body)
+             if l == " \terror = vfs_getattr(&path, stat, request_mask, flags);"),
+            None,
+        )
+        mnt_idx = next(
+            (k for k, l in enumerate(body)
+             if l == " \tstat->mnt_id = real_mount(path.mnt)->mnt_id;"),
+            None,
+        )
+        if getattr_idx is not None and mnt_idx is not None and getattr_idx < mnt_idx:
+            between = body[getattr_idx + 1 : mnt_idx]
+            if not any(l[:1] == " " and "if (error)" in l for l in between):
+                k = getattr_idx + 1
+                while k < mnt_idx and body[k][:1] == " " and body[k][1:].strip() == "":
+                    k += 1
+                new_body = body[: getattr_idx + 1] + ctx_lines + body[k:]
+                old_cnt = sum(1 for l in new_body if l[:1] in (" ", "-"))
+                new_cnt = sum(1 for l in new_body if l[:1] in (" ", "+"))
+                tail = line[m.end() :]
+                line = "@@ -%s,%d +%s,%d @@%s" % (m.group(1), old_cnt, m.group(3), new_cnt, tail)
+                body = new_body
+                updated += 1
+
+    out.append(line)
+    out.extend(body)
+    i = j
+
+if updated:
+    with open(patch_path, "w", encoding="utf-8", errors="surrogateescape", newline="\n") as f:
+        f.write("\n".join(out) + "\n")
+    print("fs/stat.c vfs_statx 补丁上下文已归一化（补入 %d 行 vfs_getattr 错误检查上下文）" % len(ctx_lines))
+else:
+    print("fs/stat.c vfs_statx 补丁上下文无需归一化")
+PYEOF
+}
+
 # 上游 rebase 到 5.15.211 后，susfs_def.h 的插入 hunk 把 trace/hooks 头文件
 # 当成了上下文：5.15.74~194 源码没有这些行，hunk 会整段被拒，最终因
 # SUSFS_IS_INODE_* 隐式声明在 clang -Werror 处中断。按源码实际内容归一化补丁副本。
 echo "归一化 SUSFS 头文件上下文"
 python3 "$SCRIPT_DIR/normalize_trace_ctx.py" "$SUSFS_PATCH"
 
-patch -p1 < "$SUSFS_PATCH" || true
+echo "归一化 fs/stat.c vfs_statx 上下文"
+normalize_stat_vfs_statx_hunk
 
-# SUSFS uses its own AV decision helper for the hidden SELinux access path.
-# Keep its reported sequence stable instead of exposing the live policy
-# generation through /selinux/access. Do not change the kernel's avd_init().
-for f in security/selinux/ss/services.c security/selinux/hooks.c; do
-  [ -f "$f" ] || continue
-  if grep -q 'void susfs_security_compute_av_user' "$f" \
-    && ! grep -q 'avd->seqno = 1;' "$f"; then
-    python3 - "$f" <<'PYEOF'
+# 旧版 android14-6.1（如 6.1.25）的 scripts/kallsyms.c 尚未合入 AOSP 的 --lto-clang，
+# 导致 SUSFS 6.1 主补丁中 usage() 与 long_options[] 两个 hunk 上下文失配被拒，
+# 进而缺失 ksu_susfs_symbol_hide 声明与 --ksu-susfs-symbol-hide 选项。
+normalize_kallsyms_lto_hunks() {
+  python3 - "$SUSFS_PATCH" <<'PYEOF'
 import re
 import sys
 
-path = sys.argv[1]
-with open(path, encoding="utf-8", errors="surrogateescape") as f:
-    text = f.read()
+patch_path = sys.argv[1]
+try:
+    src = open("scripts/kallsyms.c", encoding="utf-8", errors="surrogateescape").read()
+except OSError:
+    raise SystemExit(0)
 
-match = re.search(r"void susfs_security_compute_av_user\(", text)
-if not match:
-    raise SystemExit("SUSFS AV helper not found")
-end = text.find("\n}\n", match.start())
-if end < 0:
-    raise SystemExit("SUSFS AV helper is incomplete")
-body = text[match.start():end]
-needle = "\tavd_init(policy, avd);"
-if body.count(needle) != 1:
-    raise SystemExit("unexpected SUSFS AV initialization")
-body = body.replace(needle, needle + "\n\tavd->seqno = 1;", 1)
-text = text[:match.start()] + body + text[end:]
-with open(path, "w", encoding="utf-8", errors="surrogateescape") as f:
-    f.write(text)
+if "--lto-clang" in src:
+    raise SystemExit(0)
+
+with open(patch_path, encoding="utf-8", errors="surrogateescape") as f:
+    lines = f.read().splitlines()
+
+hdr = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+out = []
+cur_file = None
+updated = 0
+i = 0
+
+while i < len(lines):
+    line = lines[i]
+    if line.startswith("+++ b/"):
+        cur_file = line[6:].split("\t")[0].strip()
+        out.append(line)
+        i += 1
+        continue
+
+    m = hdr.match(line)
+    if not m:
+        out.append(line)
+        i += 1
+        continue
+
+    j = i + 1
+    body = []
+    while j < len(lines) and not lines[j].startswith(("@@", "diff --git")):
+        body.append(lines[j])
+        j += 1
+
+    if cur_file == "scripts/kallsyms.c":
+        new_body = []
+        changed = False
+        for l in body:
+            if l[:1] == " " and '"lto-clang"' in l:
+                changed = True
+                continue
+            if "[--base-relative] [--lto-clang]" in l:
+                new_body.append(l.replace("[--base-relative] [--lto-clang]", "[--base-relative]"))
+                changed = True
+                continue
+            new_body.append(l)
+        if changed:
+            old_cnt = sum(1 for l in new_body if l[:1] in (" ", "-"))
+            new_cnt = sum(1 for l in new_body if l[:1] in (" ", "+"))
+            tail = line[m.end() :]
+            line = "@@ -%s,%d +%s,%d @@%s" % (m.group(1), old_cnt, m.group(3), new_cnt, tail)
+            body = new_body
+            updated += 1
+
+    out.append(line)
+    out.extend(body)
+    i = j
+
+if updated:
+    with open(patch_path, "w", encoding="utf-8", errors="surrogateescape", newline="\n") as f:
+        f.write("\n".join(out) + "\n")
+    print("scripts/kallsyms.c 补丁上下文已归一化（移除 %d 个 hunk 中的 --lto-clang 上下文）" % updated)
 PYEOF
-    echo "$f: SUSFS access results now report SELinux sequence 1"
-  fi
-done
+}
+
+normalize_kallsyms_lto_hunks
+
+patch -p1 < "$SUSFS_PATCH" || true
 
 # ==================== SUSFS：SELinux 钩子不再拦截 sandbox uid ====================
 # 背景：susfs4ksu 主补丁的 SELinux 钩子条件写成 current_uid().val >= 10000，
@@ -648,6 +833,8 @@ if [[ -f fs/proc/task_mmu.c.rej ]] \
       | grep -qF 'SUSFS_IS_INODE_SUS_MAP'; then
     echo "为 show_smaps_rollup 手工补入 SUS_MAP 跳过逻辑（6.12.69+ 上下文漂移）"
     python3 - <<'PYEOF'
+import re
+
 p = "fs/proc/task_mmu.c"
 s = open(p, encoding="utf-8", errors="surrogateescape").read()
 start = s.find("static int show_smaps_rollup(struct seq_file *m, void *v)")
@@ -656,25 +843,26 @@ if start < 0 or end < 0:
     print("::error::fs/proc/task_mmu.c: 未找到 show_smaps_rollup")
     raise SystemExit(1)
 body = s[start:end]
-needle = "\tdo {\n\t\tsmap_gather_stats(vma, &mss, 0);\n"
-insert = (
-    "\tdo {\n"
-    "#ifdef CONFIG_KSU_SUSFS_SUS_MAP\n"
-    "\t\t/* SUS_MAP 标记的 VMA 整体跳过，避免 rollup 中泄露 */\n"
-    "\t\tif (vma->vm_file && SUSFS_IS_INODE_SUS_MAP(file_inode(vma->vm_file))) {\n"
-    "\t\t\tlast_vma_end = vma->vm_end;\n"
-    "\t\t\tcontinue;\n"
-    "\t\t}\n"
-    "#endif // #ifdef CONFIG_KSU_SUSFS_SUS_MAP\n"
-    "\t\tsmap_gather_stats(vma, &mss, 0);\n"
-)
+matches = list(re.finditer(r"\tdo \{\n(\t\tsmap_gather_stats\([^;\n]+\);\n)", body))
 if "SUSFS_IS_INODE_SUS_MAP" in body:
     print("show_smaps_rollup 已含 SUS_MAP 检查，跳过")
-elif body.count(needle) != 1:
+elif len(matches) != 1:
     print("::error::show_smaps_rollup 循环入口形态不是预期，跳过")
     raise SystemExit(1)
 else:
-    s = s[:start] + body.replace(needle, insert, 1) + s[end:]
+    m = matches[0]
+    insert = (
+        "\tdo {\n"
+        "#ifdef CONFIG_KSU_SUSFS_SUS_MAP\n"
+        "\t\t/* SUS_MAP 标记的 VMA 整体跳过，避免 rollup 中泄露 */\n"
+        "\t\tif (vma->vm_file && SUSFS_IS_INODE_SUS_MAP(file_inode(vma->vm_file))) {\n"
+        "\t\t\tlast_vma_end = vma->vm_end;\n"
+        "\t\t\tcontinue;\n"
+        "\t\t}\n"
+        "#endif // #ifdef CONFIG_KSU_SUSFS_SUS_MAP\n"
+        + m.group(1)
+    )
+    s = s[:start] + body[:m.start()] + insert + body[m.end():] + s[end:]
     open(p, "w", encoding="utf-8", errors="surrogateescape").write(s)
     print("show_smaps_rollup: 已补入 SUS_MAP 跳过逻辑")
 PYEOF
@@ -724,6 +912,88 @@ if [[ -f fs/statfs.c ]] && grep -qF 'susfs_sus_kstat_spoof_vfs_statfs(' fs/statf
   && ! grep -qF 'susfs_sus_kstat_spoof_vfs_statfs(' "$SUSFS_DEF_H"; then
   echo "将 susfs_sus_kstat_spoof_vfs_statfs 声明补入 include/linux/susfs_def.h"
   sed -i '/^#endif \/\/ #ifndef KSU_SUSFS_DEF_H$/i struct inode;\nstruct kstatfs;\nextern int susfs_sus_kstat_spoof_vfs_statfs(struct inode *inode, struct kstatfs *buf, bool *is_fuse);' "$SUSFS_DEF_H"
+fi
+
+# 上游 2026-12-05 将 KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS 重构到 scripts/kallsyms.c 编译期剔除，
+# 存在两处问题：
+# 1) 6.6 / 6.12 上游内核已移除 is_ignored_symbol() 内的 ignored_symbols 与指针变量 p，
+#    SUSFS 主补丁直接写入 `for (p = ksu_susfs_prefixes; *p; p++)` 导致未声明标识符编译失败；
+# 2) ksu_susfs_prefixes[] 含单字符符号名 "g"，裸前缀匹配 !strncmp(name, *p, strlen(*p))
+#    会在全版本内核（5.10~6.12）把所有 g 开头内核符号（如 getname_flags）从 kallsyms 误剔。
+# 仅在 is_ignored_symbol() 前文未声明 p 时于块内补声明（避免与 5.10/5.15/6.1 及上游后续修复
+# 冲突），并改为按符号边界（精确名、.llvm/.cfi/$ 后缀及显式下划线前缀）匹配。
+if [[ -f scripts/kallsyms.c ]] && grep -qF 'ksu_susfs_prefixes' scripts/kallsyms.c; then
+  python3 - <<'PYEOF'
+import re
+import sys
+
+path = "scripts/kallsyms.c"
+src = open(path, encoding="utf-8", errors="surrogateescape").read()
+
+start = src.find("static bool is_ignored_symbol(")
+if start < 0:
+    print("::error::scripts/kallsyms.c: 未找到 is_ignored_symbol()")
+    sys.exit(1)
+end = src.find("\n}\n", start)
+if end < 0:
+    print("::error::scripts/kallsyms.c: 未找到 is_ignored_symbol() 结束位置")
+    sys.exit(1)
+
+body = src[start:end]
+if "(*p)[len - 1] == '_'" in body:
+    print("scripts/kallsyms.c: is_ignored_symbol() 已完成 SUSFS 符号隐藏修复，跳过")
+    sys.exit(0)
+
+pat = re.compile(
+    r"(?P<indent>[ \t]*)if\s*\(\s*ksu_susfs_symbol_hide\s*\)\s*(?:"
+    r"for\s*\(\s*(?:const\s+char\s*\*\s*const\s*\*)?p\s*=\s*ksu_susfs_prefixes\s*;\s*\*p\s*;\s*p\+\+\s*\)\s*"
+    r"if\s*\(\s*!strncmp\s*\(\s*name\s*,\s*\*p\s*,\s*strlen\s*\(\s*\*p\s*\)\s*\)\s*\)\s*"
+    r"return\s+true\s*;"
+    r"|"
+    r"\{\s*(?:const\s+char\s*\*\s*const\s*\*p\s*;\s*)?"
+    r"for\s*\(\s*(?:const\s+char\s*\*\s*const\s*\*)?p\s*=\s*ksu_susfs_prefixes\s*;\s*\*p\s*;\s*p\+\+\s*\)\s*(?:"
+    r"if\s*\(\s*!strncmp\s*\(\s*name\s*,\s*\*p\s*,\s*strlen\s*\(\s*\*p\s*\)\s*\)\s*\)\s*"
+    r"return\s+true\s*;"
+    r"|"
+    r"\{\s*if\s*\(\s*!strncmp\s*\(\s*name\s*,\s*\*p\s*,\s*strlen\s*\(\s*\*p\s*\)\s*\)\s*\)\s*"
+    r"return\s+true\s*;\s*\}"
+    r")\s*\}"
+    r")"
+)
+
+m = pat.search(body)
+if not m:
+    has_any_p = bool(re.search(r"\bchar\s*\*\s*(?:const\s+)?\*p\b", body))
+    if not has_any_p and "for (p = ksu_susfs_prefixes" in body:
+        print("::error::scripts/kallsyms.c: is_ignored_symbol() 缺少变量 p 且循环形态已变化")
+        sys.exit(1)
+    print("scripts/kallsyms.c: ksu_susfs_symbol_hide 循环形态已更新，跳过改写")
+    sys.exit(0)
+
+has_outer_p = bool(re.search(r"\bchar\s*\*\s*(?:const\s+)?\*p\s*;", body[: m.start()]))
+ind = m.group("indent")
+decl = "" if has_outer_p else f"{ind}\tconst char * const *p;\n"
+replacement = (
+    f"{ind}if (ksu_susfs_symbol_hide) {{\n"
+    f"{decl}"
+    f"{ind}\tfor (p = ksu_susfs_prefixes; *p; p++) {{\n"
+    f"{ind}\t\tsize_t len = strlen(*p);\n"
+    f"{ind}\t\tif (len > 0 && !strncmp(name, *p, len) &&\n"
+    f"{ind}\t\t    ((*p)[len - 1] == '_' || name[len] == '\\0' ||\n"
+    f"{ind}\t\t     name[len] == '.' || name[len] == '$'))\n"
+    f"{ind}\t\t\treturn true;\n"
+    f"{ind}\t}}\n"
+    f"{ind}}}"
+)
+
+new_body = body[: m.start()] + replacement + body[m.end() :]
+new_src = src[:start] + new_body + src[end:]
+with open(path, "w", encoding="utf-8", errors="surrogateescape", newline="\n") as f:
+    f.write(new_src)
+
+mode = "复用外层 p" if has_outer_p else "补入块内 p 声明"
+print(f"scripts/kallsyms.c: 已修复 SUSFS 符号隐藏循环（{mode}，启用边界匹配）")
+PYEOF
 fi
 
 # 在编译前报告 SUSFS 主补丁产生的冲突文件，上游自带的已提交 .rej 不计入
